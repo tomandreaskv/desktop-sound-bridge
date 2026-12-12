@@ -21,7 +21,7 @@ DEFAULT_PORT = 5000
 SILENCE_FILL_AFTER = 0.5
 
 
-def create_app(capture, token, on_connect=None, on_disconnect=None):
+def create_app(capture, token, on_connect=None, on_disconnect=None, on_sent=None):
     app = Flask(__name__)
 
     # Nøkkelen ligger i stien, ikke i en ?query. Sonos ser da en
@@ -30,12 +30,12 @@ def create_app(capture, token, on_connect=None, on_disconnect=None):
     def live_stream(client_token):
         if not hmac.compare_digest(client_token, token):
             abort(404)
-        return Response(_stream(capture, on_connect, on_disconnect), mimetype="audio/x-wav")
+        return Response(_stream(capture, on_connect, on_disconnect, on_sent), mimetype="audio/x-wav")
 
     return app
 
 
-def _stream(capture, on_connect, on_disconnect):
+def _stream(capture, on_connect, on_disconnect, on_sent=None):
     q = capture.subscribe()
     if on_connect is not None:
         on_connect()
@@ -44,9 +44,14 @@ def _stream(capture, on_connect, on_disconnect):
         fill = silence(SILENCE_FILL_AFTER)
         while True:
             try:
-                yield q.get(timeout=SILENCE_FILL_AFTER)
+                chunk = q.get(timeout=SILENCE_FILL_AFTER)
             except queue.Empty:
-                yield fill
+                chunk = fill
+            # yield returnerer først når forrige bit er levert til nettverket.
+            # Tar Sonos ikke imot (f.eks. ved nettverksbrudd), blir vi stående her.
+            yield chunk
+            if on_sent is not None:
+                on_sent()
     finally:
         capture.unsubscribe(q)
         if on_disconnect is not None:
@@ -66,7 +71,11 @@ class StreamServer:
         self._active = 0
         self._connections_total = 0
         self.last_connect_time = None
-        self.app = create_app(capture, self.token, self._on_connect, self._on_disconnect)
+        self.last_disconnect_time = None
+        self.last_data_time = None
+        # Kalles (fra servertråden) hver gang en klient kobler til eller fra.
+        self.on_client_change = None
+        self.app = create_app(capture, self.token, self._on_connect, self._on_disconnect, self._on_sent)
 
     def _on_connect(self):
         with self._lock:
@@ -74,11 +83,30 @@ class StreamServer:
             self._connections_total += 1
             self.last_connect_time = time.monotonic()
         log.info("Sonos koblet til strømmen (%d aktive)", self._active)
+        self._notify()
 
     def _on_disconnect(self):
         with self._lock:
             self._active -= 1
+            self.last_disconnect_time = time.monotonic()
         log.info("Sonos koblet fra strømmen (%d aktive)", self._active)
+        self._notify()
+
+    def _on_sent(self):
+        self.last_data_time = time.monotonic()
+
+    def seconds_since_data(self, now=None):
+        """Sekunder siden Sonos sist tok imot lyd (None hvis aldri)."""
+        if self.last_data_time is None:
+            return None
+        return (now if now is not None else time.monotonic()) - self.last_data_time
+
+    def _notify(self):
+        if self.on_client_change is not None:
+            try:
+                self.on_client_change()
+            except Exception:
+                log.exception("Feil i on_client_change")
 
     @property
     def active_clients(self):
