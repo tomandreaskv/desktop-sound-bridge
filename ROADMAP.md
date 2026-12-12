@@ -11,7 +11,7 @@ Dette dokumentet inneholder forslag til fremtidige funksjoner, tekniske forbedri
 * **Justerbar bufferstørrelse:** Legge til en innstilling i brukergrensesnittet for å endre `BLOCK_SIZE` / samplingsfrekvens manuelt dersom brukeren har et tregere Wi-Fi-nettverk.
 
 ### 2. Nettverk og Sonos-oppdagelse
-* **Manuell IP-inntasting for Sonos:** Mulighet til å legge inn IP-adressen til en Sonos-høyttaler manuelt hvis UPnP/discovery blokkeres av lokale brannmurer.
+* ~~**Manuell IP-inntasting for Sonos**~~ – lagt inn (Fil → Legg til høyttaler via IP).
 * **Støtte for Sonos-grupper:** Mulighet til å strømme lyd til sammenslåtte høyttalergrupper eller "Stereo Pairs" direkte fra grensesnittet.
 
 ---
@@ -24,7 +24,7 @@ Dette dokumentet inneholder forslag til fremtidige funksjoner, tekniske forbedri
 
 ### 2. Auto-start og Profiler
 * **Start med Windows:** Valgfri innstilling for å starte appen automatisk når datamaskinen slås på.
-* **Husk sist brukte enhet:** Lagre den sist valgte Sonos-høyttaleren og volumnivået i en lokal konfigurasjonsfil (`config.json`), slik at alt er klart ved oppstart.
+* ~~**Husk sist brukte enhet**~~ – lagt inn (`settings.json` i appens datamappe).
 
 ---
 

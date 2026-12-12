@@ -4,6 +4,30 @@ Alle større endringer og oppdateringer for dette prosjektet vil bli dokumentert
 
 ## [Unreleased]
 
+### Feilrettinger
+* Sonos kunne stå uten lyd mens appen viste «Spiller av». Appen sjekker nå at Sonos faktisk henter strømmen, og forklarer brannmur- og nettverksproblemer hvis ikke.
+* PC-ens IP-adresse velges ut fra nettverket som når den valgte høyttaleren, ikke ruten til internett. Det løser problemer med VPN, Hyper-V og WSL-nettverkskort.
+* Tilgangsnøkkelen ligger nå i URL-stien i stedet for en `?token=`-parameter, slik at Sonos får en vanlig `.wav`-adresse.
+* Høye lydnivåer klippes i stedet for å «rulle rundt» og gi smell og knitring.
+* Var port 5000 opptatt, krasjet appen. Nå velges en ledig port.
+* Avspilling på grupperte høyttalere sendes til gruppekoordinatoren.
+
+### Stabilitet
+* Lydopptaket kjører i én tråd som deler lyden med alle tilkoblinger, og starter på nytt automatisk ved feil eller bytte av lydenhet.
+* Sonos får stillhet i stedet for brudd når opptaket henger, slik at strømmen ikke faller ut.
+* Vakthund som oppdager at Sonos stopper, pauses eller tas over av en annen kilde, og kobler til på nytt ved uventet stopp.
+* Alle kall til Sonos skjer i bakgrunnen, så vinduet fryser ikke. Volumendringer samles opp i stedet for å sendes ved hvert steg.
+* Sonos stoppes når appen lukkes.
+
+### Nytt
+* Støtte for Linux (PulseAudio/PipeWire) og macOS (BlackHole).
+* Legg til høyttaler via IP, og nettverksskann når UPnP-søket ikke finner noe.
+* Husker sist brukte høyttaler, volum og manuelle IP-adresser.
+* Loggfil og menyvalgene «Feilsøking» og «Åpne loggmappe».
+* Advarsel når appen startes i WSL.
+* `DesktopSoundBridge.spec` ligger nå i repoet, og GitHub Actions bygger `.exe`-en.
+* Testene kjøres på Windows, Linux og macOS.
+
 ### Forbedringer
 * Feil ved oppdagelse av loopback-enhet eller lydopptak vises nå i GUI-et, og kontrollene tilbakestilles slik at brukeren kan prøve igjen.
 * GitHub Actions kjører automatiske tester på Windows ved push og pull request.
