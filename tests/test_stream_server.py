@@ -54,6 +54,22 @@ class StreamRouteTests(unittest.TestCase):
         self.assertEqual(len(chunk) % audio_capture.BYTES_PER_FRAME, 0)
         response.close()
 
+    def test_data_delivery_and_client_changes_are_tracked(self):
+        capture = StubCapture([b"x", b"y"])
+        server = StreamServer(capture)
+        changes = []
+        server.on_client_change = lambda: changes.append(server.active_clients)
+        self.assertIsNone(server.seconds_since_data())
+        response = server.app.test_client().get(f"/{server.token}/stream.wav", buffered=False)
+        body = iter(response.response)
+        next(body)  # header
+        next(body)  # "x" – leveres når neste bit hentes
+        next(body)
+        self.assertLess(server.seconds_since_data(), 1.0)
+        response.close()
+        self.assertEqual(changes, [1, 0])
+        self.assertIsNotNone(server.last_disconnect_time)
+
     def test_connections_are_counted(self):
         capture = StubCapture([b"x"])
         server = StreamServer(capture)

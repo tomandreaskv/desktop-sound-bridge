@@ -16,6 +16,7 @@ Alle større endringer og oppdateringer for dette prosjektet vil bli dokumentert
 * Lydopptaket kjører i én tråd som deler lyden med alle tilkoblinger, og starter på nytt automatisk ved feil eller bytte av lydenhet.
 * Sonos får stillhet i stedet for brudd når opptaket henger, slik at strømmen ikke faller ut.
 * Vakthund som oppdager at Sonos stopper, pauses eller tas over av en annen kilde, og kobler til på nytt ved uventet stopp.
+* Vakthunden merker også når Sonos slutter å ta imot lyd uten å si fra (typisk etter et kort Wi-Fi-brudd), og kobler til på nytt etter 5 sekunder. Korte brudd i kontakten med høyttaleren tåles i inntil ett minutt.
 * Alle kall til Sonos skjer i bakgrunnen, så vinduet fryser ikke. Volumendringer samles opp i stedet for å sendes ved hvert steg.
 * Sonos stoppes når appen lukkes.
 

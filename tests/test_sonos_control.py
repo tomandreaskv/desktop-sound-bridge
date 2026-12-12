@@ -22,6 +22,19 @@ class WatchdogTests(unittest.TestCase):
     def test_paused_from_sonos_app(self):
         self.assertEqual(watchdog_action("PAUSED_PLAYBACK", True, 30, 1, 0), "paused")
 
+    def test_sonos_stuck_in_playing_without_fetching_audio_restarts(self):
+        # Etter et nettverksbrudd kan Sonos si PLAYING uten å hente lyd.
+        self.assertEqual(watchdog_action("PLAYING", True, 60, 1, 0, seconds_without_data=6), "restart")
+        self.assertEqual(watchdog_action("TRANSITIONING", True, 60, 1, 0, seconds_without_data=6), "restart")
+        self.assertEqual(watchdog_action("PLAYING", True, 60, 1, 0, seconds_without_data=1), "ok")
+
+    def test_missing_data_before_first_connection_is_reported_as_no_connection(self):
+        self.assertEqual(watchdog_action("TRANSITIONING", True, 7, 0, 0, seconds_without_data=7), "ok")
+        self.assertEqual(watchdog_action("TRANSITIONING", True, 13, 0, 0, seconds_without_data=13), "no_connection")
+
+    def test_paused_does_not_restart_even_without_data(self):
+        self.assertEqual(watchdog_action("PAUSED_PLAYBACK", True, 60, 1, 0, seconds_without_data=30), "paused")
+
     def test_unexpected_stop_restarts_then_gives_up(self):
         self.assertEqual(watchdog_action("STOPPED", True, 30, 1, 0), "restart")
         self.assertEqual(watchdog_action("STOPPED", True, 30, 1, sonos_control.MAX_RESTARTS), "failed")

@@ -21,7 +21,7 @@ APP_VERSION = "0.2.0-dev"
 
 WATCHDOG_INTERVAL_MS = 3000
 VOLUME_DEBOUNCE_MS = 200
-MAX_WATCHDOG_ERRORS = 3
+CONTACT_LOST_GIVE_UP = 60.0  # sek. uten svar fra høyttaleren før vi gir opp
 RESTART_RESET_AFTER = 60.0
 
 log = logging.getLogger("sonos_gui")
@@ -75,13 +75,15 @@ class SonosApp:
         self.connections_at_start = 0
         self.restarts = 0
         self.last_restart = 0.0
-        self.watchdog_errors = 0
+        self.contact_lost_since = None
         self.watchdog_id = None
         self.audio_problem = None
         self.volume_after_id = None
 
         capture.on_error = lambda msg: self.call_ui(self._on_audio_error, msg)
         capture.on_recovered = lambda: self.call_ui(self._on_audio_recovered)
+        if server is not None:
+            server.on_client_change = lambda: self.call_ui(self._on_client_change)
 
         self._build_ui()
         self._poll_ui_queue()
@@ -341,7 +343,7 @@ class SonosApp:
             self.play_started = time.monotonic()
             self.connections_at_start = self.server.connections_total
             self.restarts = 0
-            self.watchdog_errors = 0
+            self.contact_lost_since = None
             self.settings["last_speaker"] = name
             self.settings["volume"] = volume
             app_support.save_settings(self.settings)
@@ -380,9 +382,20 @@ class SonosApp:
     # Vakthund: følger med på at Sonos faktisk spiller strømmen vår
     # ------------------------------------------------------------------
 
-    def _schedule_watchdog(self):
+    def _schedule_watchdog(self, delay_ms=WATCHDOG_INTERVAL_MS):
         self._cancel_watchdog()
-        self.watchdog_id = self.root.after(WATCHDOG_INTERVAL_MS, self._run_watchdog)
+        self.watchdog_id = self.root.after(delay_ms, self._run_watchdog)
+
+    def _on_client_change(self):
+        # Mister Sonos strømmen, vil vi sjekke så snart den har hatt tid
+        # til å koble til igjen selv, i stedet for å vente på neste runde.
+        if self.state == "playing" and self.server.active_clients == 0:
+            self._schedule_watchdog(int(sonos_control.STREAM_LOST_AFTER * 1000) + 300)
+
+    def _seconds_without_data(self, now):
+        """Hvor lenge Sonos ikke har tatt imot lyd (frakoblet eller hengt)."""
+        since = max(self.server.last_data_time or 0.0, self.play_started)
+        return now - since
 
     def _cancel_watchdog(self):
         if self.watchdog_id is not None:
@@ -404,15 +417,21 @@ class SonosApp:
     def _on_watchdog_status(self, result):
         if self.state != "playing":
             return
-        self.watchdog_errors = 0
+        if self.contact_lost_since is not None:
+            log.info("Kontakten med høyttaleren er tilbake")
+            self.contact_lost_since = None
         transport_state, is_ours = result
         now = time.monotonic()
         connections = self.server.connections_total - self.connections_at_start
+        without_data = self._seconds_without_data(now)
         action = sonos_control.watchdog_action(
-            transport_state, is_ours, now - self.play_started, connections, self.restarts
+            transport_state, is_ours, now - self.play_started, connections, self.restarts, without_data
         )
         if action != "ok":
-            log.info("Vakthund: tilstand=%s vår=%s tilkoblinger=%s -> %s", transport_state, is_ours, connections, action)
+            log.info(
+                "Vakthund: tilstand=%s vår=%s tilkoblinger=%s uten_data=%.1fs -> %s",
+                transport_state, is_ours, connections, without_data, action,
+            )
 
         if action == "ok":
             if self.restarts and now - self.last_restart > RESTART_RESET_AFTER:
@@ -434,11 +453,13 @@ class SonosApp:
             self.restarts += 1
             self.last_restart = now
             self.play_started = now
-            self._show_playing_status(f"Avspillingen stoppet – kobler til på nytt ({self.restarts}/{sonos_control.MAX_RESTARTS})…")
+            self._show_playing_status("Lyden falt ut – kobler til på nytt…")
             coordinator, url = self.coordinator, self.stream_url
             self.run_bg(lambda: coordinator.play_uri(url), on_error=lambda e: log.warning("Gjenstart feilet: %s", e))
         elif action == "failed":
-            self._reset_to_idle("Sonos stoppet avspillingen flere ganger. Prøv å starte på nytt.")
+            self._reset_to_idle(
+                "Lyden falt ut gjentatte ganger. Sjekk nettverket (Wi-Fi-signal, strømsparing) og start på nytt."
+            )
             return
 
         self._schedule_watchdog()
@@ -446,12 +467,21 @@ class SonosApp:
     def _on_watchdog_error(self, error):
         if self.state != "playing":
             return
-        self.watchdog_errors += 1
-        if self.watchdog_errors >= MAX_WATCHDOG_ERRORS:
+        # Korte nettverksbrudd (Wi-Fi som faller ut et øyeblikk) er vanlige.
+        # Fortsett å prøve en stund før vi gir opp.
+        now = time.monotonic()
+        if self.contact_lost_since is None:
+            self.contact_lost_since = now
+            log.warning("Mistet kontakten med høyttaleren: %s", error)
+        if now - self.contact_lost_since >= CONTACT_LOST_GIVE_UP:
             self._reset_to_idle(f"Mistet kontakten med {self.active_name}.")
-            messagebox.showerror("Mistet kontakten", f"Får ikke svar fra høyttaleren:\n{error}")
+            messagebox.showerror(
+                "Mistet kontakten",
+                f"Har ikke fått svar fra høyttaleren på over et minutt:\n{error}\n\n"
+                "Sjekk at PC-en og Sonos er på nettverket.",
+            )
             return
-        self._show_playing_status("Får ikke svar fra høyttaleren…")
+        self._show_playing_status("Mistet kontakten med høyttaleren – prøver igjen…")
         self._schedule_watchdog()
 
     # ------------------------------------------------------------------

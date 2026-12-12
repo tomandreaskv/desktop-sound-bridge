@@ -18,7 +18,8 @@ DISCOVERY_TIMEOUT = 5
 # Vakthund
 NO_CONNECTION_TIMEOUT = 12.0  # sek. før vi antar at Sonos ikke når PC-en
 STARTUP_GRACE = 5.0           # sek. Sonos får på å komme i gang
-MAX_RESTARTS = 3              # automatiske gjenstarter før vi gir opp
+STREAM_LOST_AFTER = 5.0       # sek. uten at Sonos tar imot lyd før vi starter på nytt
+MAX_RESTARTS = 5              # gjenstarter (uten stabil periode imellom) før vi gir opp
 
 
 def discover_speakers(timeout=DISCOVERY_TIMEOUT):
@@ -86,7 +87,7 @@ def playback_status(coordinator, token):
     return state, token in uri
 
 
-def watchdog_action(state, is_ours, seconds_since_start, connections_total, restarts):
+def watchdog_action(state, is_ours, seconds_since_start, connections_total, restarts, seconds_without_data=0.0):
     """Bestem hva vi skal gjøre ut fra Sonos sin tilstand.
 
     Returnerer en av:
@@ -94,7 +95,8 @@ def watchdog_action(state, is_ours, seconds_since_start, connections_total, rest
       "taken_over"    – noe annet spilles nå på høyttaleren
       "paused"        – pauset fra Sonos-appen
       "no_connection" – Sonos har aldri hentet lyden (brannmur/nettverk)
-      "restart"       – avspillingen stoppet uventet, prøv igjen
+      "restart"       – avspillingen stoppet, eller Sonos henter ikke lenger
+                        lyden (f.eks. etter et nettverksbrudd); prøv igjen
       "failed"        – stoppet gjentatte ganger, gi opp
     """
     if seconds_since_start < STARTUP_GRACE:
@@ -105,6 +107,9 @@ def watchdog_action(state, is_ours, seconds_since_start, connections_total, rest
         return "no_connection"
     if state == "PAUSED_PLAYBACK":
         return "paused"
-    if state == "STOPPED":
+    # Sonos kan bli stående i PLAYING/TRANSITIONING etter et nettverksbrudd
+    # uten å hente lyd. Derfor ser vi også på om lyden faktisk blir hentet.
+    stream_lost = connections_total > 0 and seconds_without_data >= STREAM_LOST_AFTER
+    if state == "STOPPED" or stream_lost:
         return "restart" if restarts < MAX_RESTARTS else "failed"
     return "ok"
