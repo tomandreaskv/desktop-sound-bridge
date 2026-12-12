@@ -105,21 +105,29 @@ class FindLoopbackTests(unittest.TestCase):
             find_loopback(sc, None, platform="darwin")
 
 
+def make_capture(sc, **kwargs):
+    # Fast plattform: det falske lydkortet etterligner Windows-oppførselen,
+    # uansett hvilket OS testene kjører på.
+    return AudioCapture(soundcard_module=sc, platform="win32", **kwargs)
+
+
 class AudioCaptureTests(unittest.TestCase):
     def test_subscriber_receives_pcm_and_capture_stops_without_subscribers(self):
-        capture = AudioCapture(soundcard_module=FakeSoundcard([FakeRecorder()]))
+        capture = make_capture(FakeSoundcard([FakeRecorder()]))
         q = capture.subscribe()
-        chunk = q.get(timeout=2)
-        self.assertEqual(len(chunk), audio_capture.CHUNK_FRAMES * audio_capture.BYTES_PER_FRAME)
-        capture.unsubscribe(q)
-        capture.stop()
+        try:
+            chunk = q.get(timeout=2)
+            self.assertEqual(len(chunk), audio_capture.CHUNK_FRAMES * audio_capture.BYTES_PER_FRAME)
+        finally:
+            capture.unsubscribe(q)
+            capture.stop()
         self.assertFalse(capture._thread.is_alive())
 
     def test_recovers_after_recording_error(self):
         errors = []
         recovered = threading.Event()
         sc = FakeSoundcard([FakeRecorder(fail_after=2), FakeRecorder()])
-        capture = AudioCapture(soundcard_module=sc, on_error=errors.append, on_recovered=recovered.set)
+        capture = make_capture(sc, on_error=errors.append, on_recovered=recovered.set)
         q = capture.subscribe()
         try:
             self.assertTrue(recovered.wait(3), "opptaket ble ikke gjenopprettet")
@@ -131,7 +139,7 @@ class AudioCaptureTests(unittest.TestCase):
             capture.stop()
 
     def test_slow_client_queue_is_bounded(self):
-        capture = AudioCapture(soundcard_module=FakeSoundcard([FakeRecorder()]))
+        capture = make_capture(FakeSoundcard([FakeRecorder()]))
         q = capture.subscribe()
         try:
             self.assertTrue(wait_for(q.full))

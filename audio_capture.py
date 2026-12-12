@@ -123,8 +123,9 @@ def find_loopback(sc, speaker, platform=None):
 class AudioCapture:
     """Tar opp systemlyd i én tråd og deler den ut til abonnenter."""
 
-    def __init__(self, soundcard_module=None, on_error=None, on_recovered=None):
+    def __init__(self, soundcard_module=None, on_error=None, on_recovered=None, platform=None):
         self._sc = soundcard_module
+        self._platform = platform
         self.on_error = on_error
         self.on_recovered = on_recovered
         self._lock = threading.Lock()
@@ -202,7 +203,7 @@ class AudioCapture:
         while not self._stop.is_set():
             try:
                 speaker = self._sc.default_speaker()
-                mic = find_loopback(self._sc, speaker)
+                mic = find_loopback(self._sc, speaker, self._platform)
                 self.device_name = speaker.name
                 log.info("Starter lydopptak fra: %s", speaker.name)
                 with mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS) as recorder:
