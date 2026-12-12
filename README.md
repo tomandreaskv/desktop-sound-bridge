@@ -1,64 +1,87 @@
 # Desktop Sound Bridge 🎵🖥️
 
-En enkel og brukervennlig desktop-applikasjon skrevet i Python som fanger opp live systemlyd fra en Windows-PC og streamer den i sanntid til Sonos-høyttalere på det lokale nettverket med lav latens.
+En desktop-app skrevet i Python som fanger opp systemlyden fra PC-en og strømmer den i sanntid til Sonos-høyttalere på det lokale nettverket.
 
 ## Funksjoner
-* **Sanntidsopptak:** Fanger opp all systemlyd (f.eks. musikk fra Spotify, YouTube, nettleser) via Windows loopback.
-* **Grafisk Brukergrensesnitt (GUI):** Bygget med Tkinter for enkel betjening.
-* **Automatisk Enhetssøk:** Oppdager automatisk alle tilgjengelige Sonos-enheter på nettverket ditt via UPnP (`SoCo`).
-* **Live Volumkontroll:** Juster volumet direkte fra appens skyvebryter.
-* **Dynamisk IP-deteksjon:** Finner maskinens lokale IP-adresse automatisk slik at den fungerer på tvers av nettverk.
+* **Sanntidsopptak:** Fanger opp all systemlyd (Spotify, YouTube, nettleser osv.) fra standard avspillingsenhet.
+* **Plattformuavhengig:** Windows (WASAPI loopback), Linux (PulseAudio/PipeWire monitor) og macOS (via BlackHole).
+* **Automatisk enhetssøk:** Finner Sonos-høyttalere med UPnP, og faller tilbake til et nettverksskann hvis multicast blokkeres. Høyttalere kan også legges til med IP-adresse.
+* **Selvreparerende strøm:** Lydopptaket starter på nytt hvis lydenheten forsvinner eller byttes, og Sonos får stillhet i stedet for brudd. Stopper Sonos uventet, kobles den til på nytt automatisk.
+* **Tydelige feilmeldinger:** Når Sonos ikke når PC-en (typisk brannmuren), sier appen det, i stedet for å late som den spiller.
+* **Husker innstillinger:** Sist brukte høyttaler, volum og manuelt lagte IP-adresser.
+* **Loggfil:** Alt som skjer, skrives til en loggfil (Hjelp → Åpne loggmappe).
 
-## Testrelease
+## Plattformer
 
-Dette er en første testrelease (`0.1.0-beta.1`), ikke en stabil 1.0.0. Den er foreløpig bare kontrollert med automatiske tester; avspilling bør testes på din Windows-PC og Sonos-modell før daglig bruk.
-
-Strømmeserveren lytter på PC-ens valgte lokale nettverksadresse og krever en tilfeldig nøkkel som genereres ved oppstart. Sonos og PC-en må være på et nettverk der de kan nå hverandre. Brannmurregler kan måtte tillate innkommende trafikk på port 5000.
+| Plattform | Lydkilde | Merknad |
+|-----------|----------|---------|
+| Windows 10/11 | WASAPI loopback | Fungerer uten ekstra programvare. |
+| Linux | PulseAudio/PipeWire monitor | Krever `libpulse` (følger med PipeWire-pulse). Trenger `python3-tk`. |
+| macOS | BlackHole | macOS kan ikke ta opp systemlyd direkte. Installer [BlackHole](https://existential.audio/blackhole/) og send lyden dit. |
+| WSL | – | Ikke støttet for å *kjøre* appen: WSL har ikke tilgang til Windows-lyden. Bruk WSL til utvikling og kjør appen i Windows. |
 
 ---
 
-## Forutsetninger og installasjon
+## Installasjon
 
-Installer Python 3.13 og [Poetry](https://python-poetry.org/). Prosjektet bruker et lokalt virtuelt miljø i `.venv`-mappen; avhengighetene installeres ikke globalt. Kjør følgende fra prosjektmappen for å opprette miljøet og installere de låste avhengighetene:
+Installer Python 3.13 og [Poetry](https://python-poetry.org/). Prosjektet bruker et lokalt virtuelt miljø i `.venv`. Kjør fra prosjektmappen:
 
 ```powershell
 poetry sync
 ```
 
-Poetry bruker Python 3.13 som basis for det isolerte miljøet. Du kan kontrollere miljøstien med `poetry env info --path`.
-
-## Slik kjører du programmet
-
-1. Last ned eller klon dette repositoryet.
-2. Åpne en terminal i prosjektmappen.
-3. Start programmet med Python:
+## Kjøre programmet
 
 ```powershell
 poetry run python sonos_gui.py
 ```
 
-4. Velg ønsket Sonos-høyttaler i nedtrekksmenyen og trykk Start Strømming.
+Velg Sonos-høyttaleren i nedtrekksmenyen og trykk **Start strømming**.
+
+## Utvikle i WSL, kjøre i Windows
+
+Koden kan skrives og testes i WSL. Testene bruker falske lydkort og høyttalere, så de trenger verken Windows-lyd eller skjerm. Selve appen må kjøres i Windows:
+
+* Kjør den fra PowerShell i Windows med `poetry run python sonos_gui.py` (bruk et eget Windows-miljø, ikke `.venv` fra WSL).
+* Eller la GitHub Actions bygge `.exe`-en: kjør workflowen **Tests** manuelt («Run workflow»), eller push en tag `v*`. Last ned `DesktopSoundBridge-windows` under *Artifacts*.
 
 ## Tester
 
-Kjør testene fra prosjektmappen:
-
-```powershell
+```bash
 poetry run python -m unittest discover -s tests
 ```
 
-GitHub Actions kjører de samme testene på Windows ved push til `main`, pull requests mot `main` og ved manuell kjøring.
+GitHub Actions kjører testene på Windows, Linux og macOS ved push og pull request mot `main`.
 
-## Bygg Windows-programmet
-
-PyInstaller er inkludert som en utviklingsavhengighet. Bygg med den medfølgende spec-filen:
+## Bygge Windows-programmet
 
 ```powershell
-poetry run pyinstaller DesktopSoundBridge.spec
+poetry run pyinstaller --noconfirm DesktopSoundBridge.spec
 ```
 
-Den kjørbare filen blir lagt i `dist`. Test den bygde filen på en Windows-maskin med Sonos før du distribuerer den.
+Den kjørbare filen havner i `dist`.
+
+## Feilsøking: ingen lyd fra Sonos
+
+Appen varsler hvis Sonos ikke henter lyden innen noen sekunder. Det skyldes nesten alltid nettverket:
+
+1. **Brannmuren.** Første gang en ny `.exe` lytter på nettverket, spør Windows om tilgang. Har du trykket «Avbryt», eller er nettverket satt til «Offentlig», blokkeres Sonos. Tillat appen under *Windows Sikkerhet → Brannmur → Tillat en app gjennom brannmuren* for **private** nettverk. Som administrator kan du også kjøre:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "Desktop Sound Bridge" -Direction Inbound -Program "C:\sti\til\DesktopSoundBridge.exe" -Action Allow -Profile Private
+   ```
+2. **Nettverksprofil.** Sett Wi-Fi/Ethernet til «Privat» i Windows-innstillingene.
+3. **Samme nettverk.** PC-en og Sonos må være på samme nettverk. Ikke bruk gjestenett, og slå av VPN.
+4. **Finner ikke høyttaleren?** Bruk *Fil → Legg til høyttaler via IP*. IP-adressen står i Sonos-appen under *Innstillinger → System → Om*.
+
+Loggfilen ligger i `%APPDATA%\DesktopSoundBridge` (Windows), `~/.config/DesktopSoundBridge` (Linux) eller `~/Library/Application Support/DesktopSoundBridge` (macOS).
 
 ## Prosjektstruktur
 
-* sonos_gui.py – Hovedprogrammet som inneholder både Flask-serveren, lydopptaket og det grafiske grensesnittet.
+* `sonos_gui.py` – grafisk grensesnitt (Tkinter), oppstart og vakthund for avspillingen.
+* `audio_capture.py` – opptak av systemlyd i én tråd, med automatisk gjenoppretting.
+* `stream_server.py` – HTTP-server som leverer lyden som en WAV-strøm til Sonos.
+* `sonos_control.py` – søk etter og styring av Sonos-høyttalere.
+* `app_support.py` – loggfil, innstillinger og filstier.
+* `DesktopSoundBridge.spec` – PyInstaller-oppsett for Windows-bygget.
+* `sonos_stream.py`, `sonos_kontroll.py` – tidlige prototyper, brukes ikke av appen.

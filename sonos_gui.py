@@ -1,348 +1,601 @@
-import threading
-import socket
-import warnings
+"""Desktop Sound Bridge – strømmer systemlyden fra PC-en til Sonos."""
+
+import concurrent.futures
+import logging
 import os
-import sys
-import hmac
-import secrets
+import platform
 import queue
-import soundcard as sc
-from soundcard.mediafoundation import SoundcardRuntimeWarning
-import numpy as np
-import soco
+import sys
+import threading
+import time
 import tkinter as tk
-from tkinter import ttk, messagebox
-from flask import Flask, Response, request
-from werkzeug.serving import make_server
+from tkinter import messagebox, simpledialog, ttk
 
-# ==========================================
-# 0. INNSTILLINGER, LOGO OG FEILAVHJELPING
-# ==========================================
+import app_support
+import sonos_control
+from audio_capture import AudioCapture, load_soundcard
+from stream_server import StreamServer
 
-warnings.filterwarnings("ignore", category=SoundcardRuntimeWarning)
+APP_NAME = "Desktop Sound Bridge"
+APP_VERSION = "0.2.0-dev"
 
-def resource_path(relative_path):
-    """ Finner riktig filsti for ressurser, uansett om det er kildekode eller .exe. """
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base_path, relative_path)
+WATCHDOG_INTERVAL_MS = 3000
+VOLUME_DEBOUNCE_MS = 200
+MAX_WATCHDOG_ERRORS = 3
+RESTART_RESET_AFTER = 60.0
 
-ICON_PATH = resource_path("logo-2.ico")
+log = logging.getLogger("sonos_gui")
 
-# ==========================================
-# 1. KONFIGURASJON OG SERVEROPPSETT
-# ==========================================
+if sys.platform == "win32":
+    FIREWALL_STEPS = (
+        "1. Tillat Desktop Sound Bridge i Windows-brannmuren for private nettverk "
+        "(Windows Sikkerhet → Brannmur → Tillat en app gjennom brannmuren).\n"
+        "2. Sjekk at nettverket ditt er satt til «Privat», ikke «Offentlig».\n"
+    )
+elif sys.platform == "darwin":
+    FIREWALL_STEPS = (
+        "1. Tillat innkommende tilkoblinger for appen (Systeminnstillinger → "
+        "Nettverk → Brannmur → Valg).\n"
+        "2. Gi appen tilgang til «Lokalt nettverk» (Personvern og sikkerhet).\n"
+    )
+else:
+    FIREWALL_STEPS = (
+        "1. Åpne porten i brannmuren, f.eks. «sudo ufw allow {port}/tcp».\n"
+        "2. Kjører du i WSL, når ikke Sonos inn til WSL. Kjør appen i Windows i stedet.\n"
+    )
 
-app = Flask(__name__)
+FIREWALL_HELP = (
+    "Sonos fikk ikke hentet lyden fra PC-en. Dette skyldes nesten alltid "
+    "brannmuren eller nettverksoppsettet:\n\n"
+    + FIREWALL_STEPS
+    + "3. Sjekk at PC-en og Sonos er på samme nettverk (ikke gjestenett, og slå av VPN).\n\n"
+    "Sonos prøvde å nå: {url}"
+)
 
-def get_local_ip():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-
-PORT = 5000
-
-SAMPLE_RATE = 44100
-CHANNELS = 2
-BLOCK_SIZE = 4096  # Litt større buffer for jevnere avspilling
-
-STREAM_TOKEN = secrets.token_urlsafe(32)
-audio_errors = queue.SimpleQueue()
-
-
-# ==========================================
-# 2. HJELPEFUNKSJON FOR WAV-STRØM (HEADER)
-# ==========================================
-
-def get_wav_header(sample_rate, channels, bits_per_sample):
-    data_size = 0x7FFFFFFF
-    byte_rate = sample_rate * channels * (bits_per_sample // 8)
-    block_align = channels * (bits_per_sample // 8)
-    
-    header = bytearray()
-    header.extend(b'RIFF')
-    header.extend((data_size + 36).to_bytes(4, 'little'))
-    header.extend(b'WAVE')
-    header.extend(b'fmt ')
-    header.extend((16).to_bytes(4, 'little'))
-    header.extend((1).to_bytes(2, 'little'))
-    header.extend(channels.to_bytes(2, 'little'))
-    header.extend(sample_rate.to_bytes(4, 'little'))
-    header.extend(byte_rate.to_bytes(4, 'little'))
-    header.extend(block_align.to_bytes(2, 'little'))
-    header.extend(bits_per_sample.to_bytes(2, 'little'))
-    header.extend(b'data')
-    header.extend(data_size.to_bytes(4, 'little'))
-    return bytes(header)
-
-
-# ==========================================
-# 3. LYDOPPTAK OG GENERATOR-FUNKSJON (REN OG STABIL)
-# ==========================================
-
-def generate_audio_stream():
-    try:
-        mic = sc.get_microphone(sc.default_speaker().name, include_loopback=True)
-    except Exception as e:
-        audio_errors.put(f"Kunne ikke finne loopback-enhet: {e}")
-        return
-
-    yield get_wav_header(SAMPLE_RATE, CHANNELS, 16)
-
-    try:
-        with mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS) as recorder:
-            while True:
-                data = recorder.record(numframes=BLOCK_SIZE)
-                audio_data = (data * 32767).astype(np.int16)
-                yield audio_data.tobytes()
-    except Exception as e:
-        audio_errors.put(f"Feil under opptak: {e}")
-
-
-# ==========================================
-# 4. FLASK WEB-RUTE OG SERVER
-# ==========================================
-
-@app.route('/stream.wav')
-def live_stream():
-    token = request.args.get("token", "")
-    if not hmac.compare_digest(token, STREAM_TOKEN):
-        return Response(status=401)
-    return Response(generate_audio_stream(), mimetype="audio/x-wav")
-
-def start_server(server):
-    server.serve_forever()
-
-
-# ==========================================
-# 5. GRAFISK GRENSESNITT (GUI - TKINTER)
-# ==========================================
 
 class SonosApp:
-    def __init__(self, root, local_ip, server):
+    def __init__(self, root, server, capture, settings, server_error=None):
         self.root = root
-        self.local_ip = local_ip
         self.server = server
-        self.server_ready = server is not None
-        self.speakers_dict = {}
-        self.root.title("Desktop Sound Bridge")
-        self.root.geometry("420x390")
-        self.root.resizable(False, False)
+        self.capture = capture
+        self.settings = settings
+        self.server_ready = server_error is None
 
+        self.ui_queue = queue.Queue()
+        self.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="sonos")
+
+        self.speakers = {}
+        self.scanning = False
+        self.state = "idle"
+        self.active_name = None
+        self.active_speaker = None
+        self.coordinator = None
+        self.stream_url = None
+        self.play_started = 0.0
+        self.connections_at_start = 0
+        self.restarts = 0
+        self.last_restart = 0.0
+        self.watchdog_errors = 0
+        self.watchdog_id = None
+        self.audio_problem = None
+        self.volume_after_id = None
+
+        capture.on_error = lambda msg: self.call_ui(self._on_audio_error, msg)
+        capture.on_recovered = lambda: self.call_ui(self._on_audio_recovered)
+
+        self._build_ui()
+        self._poll_ui_queue()
+
+        if not self.server_ready:
+            self._set_status("Strømmeserveren kunne ikke starte.")
+            messagebox.showerror("Strømmeserver utilgjengelig", f"Kunne ikke starte strømmeserveren:\n{server_error}")
+        self.scan_speakers()
+
+    # ------------------------------------------------------------------
+    # Oppsett av vinduet
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        root = self.root
+        root.title(APP_NAME)
+        root.geometry("440x400")
+        root.resizable(False, False)
         try:
-            if os.path.exists(ICON_PATH):
-                self.root.iconbitmap(ICON_PATH)
+            icon = app_support.resource_path("logo-2.ico")
+            if os.path.exists(icon):
+                root.iconbitmap(icon)
         except Exception:
             pass
 
-        # --- Menylinje øverst ---
         menubar = tk.Menu(root)
-        
         file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Legg til høyttaler via IP…", command=self.add_speaker_by_ip)
+        file_menu.add_separator()
         file_menu.add_command(label="Avslutt", command=self.close_app)
         menubar.add_cascade(label="Fil", menu=file_menu)
-        
+
         help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="Feilsøking", command=self.show_troubleshooting)
+        help_menu.add_command(label="Åpne loggmappe", command=self.open_log_folder)
+        help_menu.add_separator()
         help_menu.add_command(label="Om programmet", command=self.show_about)
         menubar.add_cascade(label="Hjelp", menu=help_menu)
-        
         root.config(menu=menubar)
 
-        # --- Overskrift ---
-        title_label = ttk.Label(root, text="Desktop Sound Bridge", font=("Arial", 14, "bold"))
-        title_label.pack(pady=15)
+        ttk.Label(root, text=APP_NAME, font=("Arial", 14, "bold")).pack(pady=15)
 
-        # --- Høyttaler-seksjon ---
         frame_speakers = ttk.LabelFrame(root, text=" Velg høyttaler ", padding=10)
         frame_speakers.pack(fill="x", padx=20, pady=5)
-
-        self.combo_speakers = ttk.Combobox(frame_speakers, state="readonly", width=28)
+        self.combo_speakers = ttk.Combobox(frame_speakers, state="readonly", width=30)
         self.combo_speakers.pack(side="left", padx=5)
+        self.combo_speakers.bind("<<ComboboxSelected>>", lambda _e: self._update_controls())
+        self.btn_scan = ttk.Button(frame_speakers, text="Søk", command=self.scan_speakers)
+        self.btn_scan.pack(side="right", padx=5)
 
-        btn_scan = ttk.Button(frame_speakers, text="Søk", command=self.scan_speakers)
-        btn_scan.pack(side="right", padx=5)
-
-        # --- Volum-seksjon ---
         frame_vol = ttk.LabelFrame(root, text=" Volum ", padding=10)
         frame_vol.pack(fill="x", padx=20, pady=10)
-
+        self.vol_label = ttk.Label(frame_vol, width=4, anchor="e")
+        self.vol_label.pack(side="right")
         self.vol_slider = ttk.Scale(frame_vol, from_=0, to=100, orient="horizontal", command=self.change_volume)
-        self.vol_slider.set(20)
+        self.vol_slider.set(self.settings.get("volume", 20))
         self.vol_slider.pack(fill="x", padx=5)
+        self.vol_label.config(text=str(int(self.vol_slider.get())))
 
-        # --- Kontrollknapper ---
         frame_btn = ttk.Frame(root, padding=10)
         frame_btn.pack(fill="x", padx=20, pady=10)
-
-        self.btn_start = ttk.Button(frame_btn, text="Start Strømming", command=self.start_streaming)
+        self.btn_start = ttk.Button(frame_btn, text="Start strømming", command=self.start_streaming)
         self.btn_start.pack(side="left", expand=True, fill="x", padx=5)
-
-        self.btn_stop = ttk.Button(frame_btn, text="Stopp", command=self.stop_streaming, state="disabled")
+        self.btn_stop = ttk.Button(frame_btn, text="Stopp", command=self.stop_streaming)
         self.btn_stop.pack(side="right", expand=True, fill="x", padx=5)
 
-        # --- Statusfelt ---
-        status = f"IP: {local_ip} | Klar" if self.server_ready else "Strømming utilgjengelig"
-        self.status_label = ttk.Label(root, text=status, font=("Arial", 9, "italic"))
+        self.status_label = ttk.Label(root, text="", font=("Arial", 9, "italic"), wraplength=400, justify="center")
         self.status_label.pack(pady=10)
 
-        self.btn_scan = btn_scan
-        if not self.server_ready:
-            self.btn_start.config(state="disabled")
+        self._update_controls()
 
-        self.audio_error_poll_id = self.root.after(250, self._poll_audio_errors)
-        self.scan_speakers()
+    # ------------------------------------------------------------------
+    # Tråd-trygg kommunikasjon med GUI-et
+    # ------------------------------------------------------------------
 
-    def _poll_audio_errors(self):
-        try:
-            error = audio_errors.get_nowait()
-        except queue.Empty:
+    def call_ui(self, fn, *args):
+        """Kjør `fn` i GUI-tråden. Trygg å kalle fra hvilken som helst tråd."""
+        self.ui_queue.put((fn, args))
+
+    def _poll_ui_queue(self):
+        while True:
+            try:
+                fn, args = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn(*args)
+            except Exception:
+                log.exception("Feil i GUI-callback")
+        self.root.after(50, self._poll_ui_queue)
+
+    def run_bg(self, fn, on_success=None, on_error=None):
+        """Kjør Sonos-kall i bakgrunnen (ett om gangen) og svar i GUI-tråden."""
+
+        def task():
+            try:
+                result = fn()
+            except Exception as e:
+                log.warning("Sonos-kall feilet: %s", e, exc_info=True)
+                if on_error is not None:
+                    self.call_ui(on_error, e)
+                return
+            if on_success is not None:
+                self.call_ui(on_success, result)
+
+        return self.worker.submit(task)
+
+    # ------------------------------------------------------------------
+    # Tilstand og knapper
+    # ------------------------------------------------------------------
+
+    def _set_status(self, text):
+        self.status_label.config(text=text)
+
+    def _set_state(self, state):
+        log.info("Tilstand: %s -> %s", self.state, state)
+        self.state = state
+        self._update_controls()
+
+    def _update_controls(self):
+        idle = self.state == "idle"
+        has_speaker = bool(self.combo_speakers.get()) and self.combo_speakers.get() in self.speakers
+        self.btn_start.config(state="normal" if idle and has_speaker and self.server_ready else "disabled")
+        self.btn_stop.config(state="normal" if self.state == "playing" else "disabled")
+        self.combo_speakers.config(state="readonly" if idle and not self.scanning else "disabled")
+        self.btn_scan.config(state="normal" if idle and not self.scanning else "disabled")
+
+    def _reset_to_idle(self, status):
+        self._cancel_watchdog()
+        self.coordinator = None
+        self.active_speaker = None
+        self.active_name = None
+        self.stream_url = None
+        self._set_state("idle")
+        self._set_status(status)
+
+    # ------------------------------------------------------------------
+    # Søk etter høyttalere
+    # ------------------------------------------------------------------
+
+    def scan_speakers(self):
+        if self.scanning or self.state != "idle":
+            return
+        self.scanning = True
+        self._update_controls()
+        self._set_status("Søker etter Sonos-høyttalere…")
+        manual_ips = list(self.settings.get("manual_ips", []))
+
+        def discover():
+            found = []
             error = None
+            try:
+                found = [(sp.player_name, sp) for sp in sonos_control.discover_speakers()]
+            except Exception as e:
+                log.warning("Søk etter høyttalere feilet: %s", e, exc_info=True)
+                error = e
+            known_ips = {sp.ip_address for _, sp in found}
+            for ip in manual_ips:
+                if ip in known_ips:
+                    continue
+                try:
+                    sp = sonos_control.speaker_from_ip(ip)
+                    found.append((sp.player_name, sp))
+                except Exception as e:
+                    log.warning("Fant ikke høyttaler på %s: %s", ip, e)
+            self.call_ui(self._finish_scan, found, error)
 
-        if error is not None:
-            self.status_label.config(text="Lydstrømmen stoppet på grunn av en feil.")
-            self.btn_start.config(state="normal" if self.server_ready else "disabled")
-            self.btn_stop.config(state="disabled")
-            self.combo_speakers.config(state="readonly")
-            messagebox.showerror("Lydopptak feilet", error)
+        threading.Thread(target=discover, name="discovery", daemon=True).start()
 
-        self.audio_error_poll_id = self.root.after(250, self._poll_audio_errors)
+    def _finish_scan(self, found, error):
+        self.scanning = False
+        self.speakers = {}
+        names = [name for name, _ in found]
+        for name, sp in found:
+            label = name if names.count(name) == 1 else f"{name} ({sp.ip_address})"
+            self.speakers[label] = sp
 
-    def close_app(self):
-        self.root.after_cancel(self.audio_error_poll_id)
-        if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
-        self.root.destroy()
+        labels = list(self.speakers)
+        self.combo_speakers["values"] = labels
+        last = self.settings.get("last_speaker")
+        if last in self.speakers:
+            self.combo_speakers.set(last)
+        elif labels:
+            self.combo_speakers.current(0)
+        else:
+            self.combo_speakers.set("")
+
+        if labels:
+            self._set_status(f"Fant {len(labels)} høyttaler(e).")
+        elif error is not None:
+            self._set_status(f"Søket feilet: {error}")
+        else:
+            self._set_status(
+                "Fant ingen Sonos-høyttalere. Sjekk at PC-en er på samme nettverk, "
+                "eller legg til høyttaleren via IP (Fil-menyen)."
+            )
+        self._update_controls()
+
+    def add_speaker_by_ip(self):
+        ip = simpledialog.askstring(
+            "Legg til høyttaler",
+            "IP-adressen til Sonos-høyttaleren\n(finnes i Sonos-appen under Innstillinger → System → Om):",
+            parent=self.root,
+        )
+        if not ip:
+            return
+        self._set_status(f"Kobler til {ip}…")
+
+        def on_success(result):
+            name, sp = result
+            ips = self.settings.setdefault("manual_ips", [])
+            if sp.ip_address not in ips:
+                ips.append(sp.ip_address)
+            self.settings["last_speaker"] = name
+            app_support.save_settings(self.settings)
+            self.speakers[name] = sp
+            self.combo_speakers["values"] = list(self.speakers)
+            self.combo_speakers.set(name)
+            self._set_status(f"La til {name}.")
+            self._update_controls()
+
+        def on_error(e):
+            self._set_status("Fant ingen Sonos-høyttaler på den adressen.")
+            messagebox.showerror("Feil", f"Fant ingen Sonos-høyttaler på {ip}:\n{e}")
+
+        def connect():
+            sp = sonos_control.speaker_from_ip(ip)
+            return sp.player_name, sp
+
+        self.run_bg(connect, on_success, on_error)
+
+    # ------------------------------------------------------------------
+    # Start / stopp
+    # ------------------------------------------------------------------
+
+    def start_streaming(self):
+        name = self.combo_speakers.get()
+        speaker = self.speakers.get(name)
+        if speaker is None:
+            messagebox.showwarning("Velg høyttaler", "Velg en høyttaler først.")
+            return
+        volume = int(self.vol_slider.get())
+        self._set_state("starting")
+        self._set_status(f"Kobler til {name}…")
+
+        def start():
+            local_ip = sonos_control.local_ip_for(speaker.ip_address)
+            url = self.server.url_for(local_ip)
+            log.info("Ber %s spille %s", name, self.server.public_url_for(local_ip))
+            coordinator = sonos_control.start_stream(speaker, url, volume)
+            return coordinator, url
+
+        def on_success(result):
+            self.coordinator, self.stream_url = result
+            self.active_speaker = speaker
+            self.active_name = name
+            self.play_started = time.monotonic()
+            self.connections_at_start = self.server.connections_total
+            self.restarts = 0
+            self.watchdog_errors = 0
+            self.settings["last_speaker"] = name
+            self.settings["volume"] = volume
+            app_support.save_settings(self.settings)
+            self._set_state("playing")
+            self._show_playing_status()
+            self._schedule_watchdog()
+
+        def on_error(e):
+            self._reset_to_idle("Kunne ikke starte avspillingen.")
+            messagebox.showerror("Feil", f"Kunne ikke starte avspilling på {name}:\n{e}")
+
+        self.run_bg(start, on_success, on_error)
+
+    def stop_streaming(self):
+        if self.state != "playing" or self.coordinator is None:
+            return
+        coordinator = self.coordinator
+        self._cancel_watchdog()
+        self._set_state("stopping")
+        self._set_status("Stopper…")
+        self.run_bg(
+            lambda: sonos_control.stop_stream(coordinator),
+            on_success=lambda _r: self._reset_to_idle("Avspilling stoppet."),
+            on_error=lambda e: self._reset_to_idle(f"Avspilling stoppet (høyttaleren svarte ikke: {e})."),
+        )
+
+    def _show_playing_status(self, extra=None):
+        text = f"Spiller av på: {self.active_name}"
+        if self.audio_problem:
+            text += "\nProblem med lydopptaket – prøver igjen…"
+        if extra:
+            text += f"\n{extra}"
+        self._set_status(text)
+
+    # ------------------------------------------------------------------
+    # Vakthund: følger med på at Sonos faktisk spiller strømmen vår
+    # ------------------------------------------------------------------
+
+    def _schedule_watchdog(self):
+        self._cancel_watchdog()
+        self.watchdog_id = self.root.after(WATCHDOG_INTERVAL_MS, self._run_watchdog)
+
+    def _cancel_watchdog(self):
+        if self.watchdog_id is not None:
+            self.root.after_cancel(self.watchdog_id)
+            self.watchdog_id = None
+
+    def _run_watchdog(self):
+        self.watchdog_id = None
+        if self.state != "playing":
+            return
+        coordinator = self.coordinator
+        token = self.server.token
+        self.run_bg(
+            lambda: sonos_control.playback_status(coordinator, token),
+            on_success=self._on_watchdog_status,
+            on_error=self._on_watchdog_error,
+        )
+
+    def _on_watchdog_status(self, result):
+        if self.state != "playing":
+            return
+        self.watchdog_errors = 0
+        transport_state, is_ours = result
+        now = time.monotonic()
+        connections = self.server.connections_total - self.connections_at_start
+        action = sonos_control.watchdog_action(
+            transport_state, is_ours, now - self.play_started, connections, self.restarts
+        )
+        if action != "ok":
+            log.info("Vakthund: tilstand=%s vår=%s tilkoblinger=%s -> %s", transport_state, is_ours, connections, action)
+
+        if action == "ok":
+            if self.restarts and now - self.last_restart > RESTART_RESET_AFTER:
+                self.restarts = 0
+            self._show_playing_status()
+        elif action == "paused":
+            self._show_playing_status("Pauset fra Sonos-appen.")
+        elif action == "taken_over":
+            self._reset_to_idle(f"Noe annet spilles nå på {self.active_name}. Strømmingen er avsluttet.")
+            return
+        elif action == "no_connection":
+            url = self.stream_url.replace(self.server.token, "…")
+            coordinator = self.coordinator
+            self._reset_to_idle("Sonos fikk ikke kontakt med PC-en.")
+            self.run_bg(lambda: sonos_control.stop_stream(coordinator))
+            messagebox.showerror("Ingen lyd til Sonos", FIREWALL_HELP.format(url=url, port=self.server.port))
+            return
+        elif action == "restart":
+            self.restarts += 1
+            self.last_restart = now
+            self.play_started = now
+            self._show_playing_status(f"Avspillingen stoppet – kobler til på nytt ({self.restarts}/{sonos_control.MAX_RESTARTS})…")
+            coordinator, url = self.coordinator, self.stream_url
+            self.run_bg(lambda: coordinator.play_uri(url), on_error=lambda e: log.warning("Gjenstart feilet: %s", e))
+        elif action == "failed":
+            self._reset_to_idle("Sonos stoppet avspillingen flere ganger. Prøv å starte på nytt.")
+            return
+
+        self._schedule_watchdog()
+
+    def _on_watchdog_error(self, error):
+        if self.state != "playing":
+            return
+        self.watchdog_errors += 1
+        if self.watchdog_errors >= MAX_WATCHDOG_ERRORS:
+            self._reset_to_idle(f"Mistet kontakten med {self.active_name}.")
+            messagebox.showerror("Mistet kontakten", f"Får ikke svar fra høyttaleren:\n{error}")
+            return
+        self._show_playing_status("Får ikke svar fra høyttaleren…")
+        self._schedule_watchdog()
+
+    # ------------------------------------------------------------------
+    # Lydopptak
+    # ------------------------------------------------------------------
+
+    def _on_audio_error(self, message):
+        self.audio_problem = message
+        if self.state == "playing":
+            self._show_playing_status()
+
+    def _on_audio_recovered(self):
+        self.audio_problem = None
+        if self.state == "playing":
+            self._show_playing_status()
+
+    # ------------------------------------------------------------------
+    # Volum
+    # ------------------------------------------------------------------
+
+    def change_volume(self, value):
+        self.vol_label.config(text=str(int(float(value))))
+        # Endre volum på høyttaleren bare mens vi strømmer, og ikke for
+        # hvert eneste steg når skyvebryteren dras.
+        if self.state != "playing":
+            return
+        if self.volume_after_id is not None:
+            self.root.after_cancel(self.volume_after_id)
+        self.volume_after_id = self.root.after(VOLUME_DEBOUNCE_MS, self._send_volume)
+
+    def _send_volume(self):
+        self.volume_after_id = None
+        speaker = self.active_speaker
+        if speaker is None:
+            return
+        volume = int(self.vol_slider.get())
+        self.settings["volume"] = volume
+        self.run_bg(
+            lambda: sonos_control.set_volume(speaker, volume),
+            on_error=lambda e: self._show_playing_status(f"Kunne ikke endre volum: {e}"),
+        )
+
+    # ------------------------------------------------------------------
+    # Menyvalg
+    # ------------------------------------------------------------------
 
     def show_about(self):
         messagebox.showinfo(
             "Om programmet",
-            "Desktop Sound Bridge v0.1.0-beta.1\n\n"
-            "Lar deg streame live systemlyd fra din Windows-PC "
-            "direkte til Sonos-høyttalere på det lokale nettverket."
+            f"{APP_NAME} {APP_VERSION}\n\n"
+            "Strømmer live systemlyd fra PC-en til Sonos-høyttalere på det lokale nettverket.",
         )
 
-    def scan_speakers(self):
-        self.status_label.config(text="Søker etter Sonos-enheter...")
-        self.btn_scan.config(state="disabled")
+    def show_troubleshooting(self):
+        port = self.server.port if self.server_ready else "–"
+        device = self.capture.device_name or "(ikke startet ennå)"
+        messagebox.showinfo(
+            "Feilsøking",
+            f"Strømmeserver: port {port}\n"
+            f"Lydkilde: {device}\n\n"
+            "Hører du ingen lyd?\n"
+            + FIREWALL_STEPS.format(port=port)
+            + "3. PC og Sonos må være på samme nettverk (ikke gjestenett, slå av VPN).\n"
+            "4. Lyden tas fra standard avspillingsenhet.\n\n"
+            f"Loggfil: {app_support.data_dir()}",
+        )
 
-        def discover_speakers():
-            try:
-                found = list(soco.discover())
-            except Exception as e:
-                self.root.after(0, self._finish_scan, None, e)
-                return
-            self.root.after(0, self._finish_scan, found, None)
-
-        threading.Thread(target=discover_speakers, daemon=True).start()
-
-    def _finish_scan(self, found, error):
-        self.btn_scan.config(state="normal")
-        if error is not None:
-            self.status_label.config(text="Feil under søk.")
-            messagebox.showerror("Feil", f"Kunne ikke søke etter enheter:\n{error}")
-            return
-
-        self.speakers_dict = {sp.player_name: sp for sp in found}
-        names = list(self.speakers_dict.keys())
-        self.combo_speakers["values"] = names
-        if names:
-            self.combo_speakers.current(0)
-            self.status_label.config(text=f"Fant {len(names)} enhet(er).")
-        else:
-            self.combo_speakers.set("")
-            self.status_label.config(text="Fant ingen Sonos-enheter.")
-
-    def start_streaming(self):
-        selected_name = self.combo_speakers.get()
-        if not selected_name:
-            messagebox.showwarning("Advarsel", "Vennligst velg en høyttaler først!")
-            return
-
-        target_speaker = self.speakers_dict.get(selected_name)
-        if target_speaker is None:
-            messagebox.showerror("Feil", "Den valgte høyttaleren er ikke lenger tilgjengelig. Søk på nytt.")
-            return
-        if not self.server_ready:
-            messagebox.showerror("Feil", "Strømmeserveren er ikke tilgjengelig.")
-            return
-
+    def open_log_folder(self):
+        path = app_support.data_dir()
         try:
-            target_speaker.volume = int(self.vol_slider.get())
-            stream_url = f"http://{self.local_ip}:{PORT}/stream.wav?token={STREAM_TOKEN}"
-            target_speaker.play_uri(stream_url)
+            app_support.open_folder(path)
+        except Exception:
+            messagebox.showinfo("Loggmappe", str(path))
 
-            self.status_label.config(text=f"Spiller av på: {selected_name}")
-            self.btn_start.config(state="disabled")
-            self.btn_stop.config(state="normal")
-            self.combo_speakers.config(state="disabled")
-        except Exception as e:
-            messagebox.showerror("Feil", f"Kunne ikke starte avspilling:\n{e}")
+    # ------------------------------------------------------------------
+    # Avslutning
+    # ------------------------------------------------------------------
 
-    def stop_streaming(self, *args):
-        selected_name = self.combo_speakers.get()
-        target_speaker = self.speakers_dict.get(selected_name)
-        if target_speaker is None:
-            messagebox.showerror("Feil", "Fant ikke den valgte høyttaleren. Søk på nytt.")
-            return
-        try:
-            target_speaker.stop()
-        except Exception as e:
-            messagebox.showerror("Feil", f"Kunne ikke stoppe avspillingen:\n{e}")
-            return
-
-        self.status_label.config(text="Avspilling stoppet.")
-        self.btn_start.config(state="normal")
-        self.btn_stop.config(state="disabled")
-        self.combo_speakers.config(state="readonly")
-
-    def change_volume(self, val):
-        selected_name = self.combo_speakers.get()
-        target_speaker = self.speakers_dict.get(selected_name)
-        if target_speaker:
+    def close_app(self):
+        log.info("Avslutter")
+        self._cancel_watchdog()
+        if self.coordinator is not None and self.state in ("playing", "starting"):
+            coordinator = self.coordinator
+            future = self.worker.submit(sonos_control.stop_stream, coordinator)
             try:
-                target_speaker.volume = int(float(val))
+                future.result(timeout=3)
             except Exception as e:
-                self.status_label.config(text=f"Kunne ikke endre volum: {e}")
+                log.warning("Kunne ikke stoppe høyttaleren ved avslutning: %s", e)
+        self.settings["volume"] = int(self.vol_slider.get())
+        app_support.save_settings(self.settings)
+        self.worker.shutdown(wait=False, cancel_futures=True)
+        if self.server_ready:
+            self.server.stop()
+        self.capture.stop(timeout=1)
+        self.root.destroy()
 
 
-# ==========================================
-# 6. HOVEDPROGRAM
-# ==========================================
+def running_in_wsl():
+    return sys.platform.startswith("linux") and "microsoft" in platform.release().lower()
 
-if __name__ == '__main__':
-    root = tk.Tk()
-    local_ip = None
-    server = None
-    startup_error = None
+
+def main():
+    log_file = app_support.setup_logging()
+    log.info("Starter %s %s (logg: %s)", APP_NAME, APP_VERSION, log_file)
+
+    # Må importeres i hovedtråden før Tk startes (COM på Windows).
+    soundcard_module = None
+    soundcard_error = None
     try:
-        local_ip = get_local_ip()
+        soundcard_module = load_soundcard()
+    except Exception as e:
+        log.exception("Kunne ikke laste lydbiblioteket")
+        soundcard_error = e
+
+    settings = app_support.load_settings()
+    capture = AudioCapture(soundcard_module=soundcard_module)
+    server = StreamServer(capture)
+    server_error = None
+    try:
+        server.start()
     except OSError as e:
-        startup_error = e
+        log.exception("Kunne ikke starte strømmeserveren")
+        server_error = e
 
-    if local_ip is not None:
-        try:
-            server = make_server(local_ip, PORT, app, threaded=True)
-        except OSError as e:
-            startup_error = e
+    root = tk.Tk()
 
-    sonos_app = SonosApp(root, local_ip, server)
-    if startup_error is not None:
-        message = (
-            f"Kunne ikke finne en lokal nettverksadresse:\n{startup_error}"
-            if local_ip is None
-            else f"Kunne ikke starte strømmeserveren på port {PORT}:\n{startup_error}"
+    def report_callback_exception(exc_type, exc_value, exc_tb):
+        log.error("Uventet feil", exc_info=(exc_type, exc_value, exc_tb))
+        messagebox.showerror("Uventet feil", f"{exc_value}\n\nDetaljer er skrevet til loggfilen.")
+
+    root.report_callback_exception = report_callback_exception
+
+    sonos_app = SonosApp(root, server, capture, settings, server_error=server_error)
+    if soundcard_error is not None:
+        messagebox.showerror("Lydopptak utilgjengelig", f"Kunne ikke laste lydbiblioteket:\n{soundcard_error}")
+    if running_in_wsl():
+        messagebox.showwarning(
+            "Kjører i WSL",
+            "Appen kjører i WSL. Herfra kan den ikke ta opp lyden fra Windows, og Sonos "
+            "når vanligvis ikke inn til WSL. Start appen i Windows i stedet.",
         )
-        messagebox.showerror(
-            "Strømmeserver utilgjengelig",
-            message,
-        )
-
-    if server is not None:
-        server_thread = threading.Thread(target=start_server, args=(server,), daemon=True)
-        server_thread.start()
-
     root.protocol("WM_DELETE_WINDOW", sonos_app.close_app)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
